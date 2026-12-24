@@ -75,6 +75,7 @@ let activeStream: MediaStream | null = null;
 let transmitter: LiveTransmitter | null = null;
 let isLive = false;
 let isStarting = false;
+let isReconnecting = false;
 let liveStartedAt = 0;
 let liveClockTimer: number | null = null;
 let liveLabelEl: HTMLSpanElement | null = null;
@@ -98,7 +99,10 @@ function showError(message: string): void {
   errorBanner.classList.remove('hidden');
 }
 
-function updateLivePill(state: 'idle' | 'connecting' | 'live'): void {
+function updateLivePill(
+  state: 'idle' | 'connecting' | 'reconnecting' | 'live',
+  detail?: string,
+): void {
   if (state === 'live') {
     if (!liveLabelEl || !liveStatusPill.contains(liveLabelEl)) {
       liveStatusPill.textContent = '';
@@ -107,18 +111,24 @@ function updateLivePill(state: 'idle' | 'connecting' | 'live'): void {
       liveLabelEl = document.createElement('span');
       liveStatusPill.append(dot, liveLabelEl);
     }
-    liveStatusPill.classList.remove('hidden');
+    liveStatusPill.classList.remove('hidden', 'reconnecting');
     liveStatusPill.classList.add('live');
     liveLabelEl.textContent = `AO VIVO · ${formatElapsed(Date.now() - liveStartedAt)}`;
     return;
   }
   liveLabelEl = null;
-  if (state === 'connecting') {
+  if (state === 'reconnecting') {
     liveStatusPill.classList.remove('hidden', 'live');
+    liveStatusPill.classList.add('reconnecting');
+    liveStatusPill.textContent = detail || 'Reconectando...';
+    return;
+  }
+  if (state === 'connecting') {
+    liveStatusPill.classList.remove('hidden', 'live', 'reconnecting');
     liveStatusPill.textContent = 'Conectando...';
     return;
   }
-  liveStatusPill.classList.remove('live');
+  liveStatusPill.classList.remove('live', 'reconnecting');
   liveStatusPill.classList.add('hidden');
   liveStatusPill.textContent = '';
 }
@@ -396,7 +406,7 @@ async function startTransmission(): Promise<void> {
     syncButtonsState();
 
     liveClockTimer = window.setInterval(() => {
-      if (isLive) updateLivePill('live');
+      if (isLive && !isReconnecting) updateLivePill('live');
     }, 1000);
 
     const tx = new LiveTransmitter({
@@ -410,13 +420,20 @@ async function startTransmission(): Promise<void> {
       onStats: updateStatsView,
       onStatusChange: (status, detail) => {
         if (status === 'connecting') {
+          isReconnecting = false;
           updateLivePill('connecting');
+        } else if (status === 'reconnecting') {
+          isReconnecting = true;
+          updateLivePill('reconnecting', detail);
         } else if (status === 'live') {
+          isReconnecting = false;
+          showError('');
           telemetryBox.classList.remove('hidden');
           updateLivePill('live');
         } else {
           isLive = false;
           isStarting = false;
+          isReconnecting = false;
           if (transmitter === tx) {
             transmitter = null;
           }
@@ -439,6 +456,7 @@ async function startTransmission(): Promise<void> {
   } catch (err) {
     isStarting = false;
     isLive = false;
+    isReconnecting = false;
     if (liveClockTimer !== null) {
       window.clearInterval(liveClockTimer);
       liveClockTimer = null;
@@ -467,6 +485,7 @@ function stopTransmission(): void {
   }
   if (isStarting) {
     isStarting = false;
+    isReconnecting = false;
     cleanupStreamResources();
     syncPreviewDisplay(selectedSource ? 'thumb' : 'empty');
     updateLivePill('idle');

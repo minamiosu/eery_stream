@@ -118,6 +118,11 @@ select {
   border-color: rgba(237, 66, 69, 0.45);
 }
 
+.status-pill.reconnecting {
+  color: #f0b232;
+  border-color: rgba(240, 178, 50, 0.45);
+}
+
 .live-dot {
   width: 6px;
   height: 6px;

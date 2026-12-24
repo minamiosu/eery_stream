@@ -13,6 +13,11 @@ export interface TelemetrySnapshot {
   bitrateKbps: number;
 }
 
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000] as const;
+const CONNECT_TIMEOUT_MS = 10_000;
+const PONG_PAYLOAD = '{"type":"pong"}';
+const CLOSE_REPLACED = 4001;
+
 export interface TransmitterOptions {
   wsUrl: string;
   streamKey: string;
@@ -22,7 +27,10 @@ export interface TransmitterOptions {
   probed: ProbedCodec;
   preset: StreamPreset;
   onStats: (stats: TelemetrySnapshot) => void;
-  onStatusChange: (status: 'connecting' | 'live' | 'error' | 'stopped', detail?: string) => void;
+  onStatusChange: (
+    status: 'connecting' | 'live' | 'reconnecting' | 'error' | 'stopped',
+    detail?: string,
+  ) => void;
 }
 
 export async function probeBestCodec(
@@ -73,6 +81,7 @@ export function normalizeWsUrl(raw: string): string | null {
 
 export class LiveTransmitter {
   private readonly options: TransmitterOptions;
+  private readonly targetUrl: string;
   private ws: WebSocket | null = null;
   private videoEncoder: VideoEncoder | null = null;
   private audioEncoder: AudioEncoder | null = null;
@@ -80,6 +89,9 @@ export class LiveTransmitter {
   private activeStream: MediaStream;
   private unsubAudioPcm: (() => void) | null = null;
   private statsTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private reconnectAttempts = 0;
+  private lastCloseCode = 0;
   private stopped = false;
   private forceNextKeyframe = true;
   private droppedVideoFrame = false;
@@ -94,6 +106,8 @@ export class LiveTransmitter {
   public constructor(options: TransmitterOptions) {
     this.options = options;
     this.activeStream = options.stream;
+    const base = options.wsUrl.replace(/\/+$/, '');
+    this.targetUrl = `${base}/?streamKey=${encodeURIComponent(options.streamKey)}&role=tx`;
     this.codecInfoJson = JSON.stringify({
       type: 'codec_info',
       family: options.probed.candidate.family,
@@ -106,52 +120,17 @@ export class LiveTransmitter {
 
   public async start(): Promise<void> {
     this.stopped = false;
+    this.reconnectAttempts = 0;
+    this.lastCloseCode = 0;
     this.options.onStatusChange('connecting');
 
-    const base = this.options.wsUrl.replace(/\/+$/, '');
-    const targetUrl = `${base}/?streamKey=${encodeURIComponent(this.options.streamKey)}&role=tx`;
-
-    const ws = new WebSocket(targetUrl);
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
-
-    await new Promise<void>((resolve, reject) => {
-      const onOpen = () => {
-        ws.removeEventListener('error', onError);
-        resolve();
-      };
-      const onError = () => {
-        ws.removeEventListener('open', onOpen);
-        reject(new Error('Falha ao conectar ao servidor WebSocket'));
-      };
-      ws.addEventListener('open', onOpen, { once: true });
-      ws.addEventListener('error', onError, { once: true });
-    });
-
+    const ws = await this.openSocket();
     if (this.stopped) {
       ws.close();
       return;
     }
 
-    ws.addEventListener('message', (event) => {
-      if (typeof event.data !== 'string') return;
-      if (event.data.includes('request_keyframe')) {
-        this.forceNextKeyframe = true;
-      }
-    });
-
-    ws.addEventListener('close', () => {
-      if (!this.stopped) {
-        this.stop('error', 'Conexão encerrada pelo servidor');
-      }
-    });
-
-    ws.addEventListener('error', () => {
-      if (!this.stopped) {
-        this.stop('error', 'Erro na conexão WebSocket');
-      }
-    });
-
+    this.attachSocket(ws);
     this.announceCodec();
     this.startVideoPipeline();
     if (this.options.captureAudio) {
@@ -161,9 +140,130 @@ export class LiveTransmitter {
     this.options.onStatusChange('live');
   }
 
+  private openSocket(): Promise<WebSocket> {
+    return new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(this.targetUrl);
+      ws.binaryType = 'arraybuffer';
+      let settled = false;
+
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          ws.close();
+        } catch {}
+        reject(new Error('Tempo esgotado ao conectar ao servidor WebSocket'));
+      }, CONNECT_TIMEOUT_MS);
+
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        ws.removeEventListener('open', onOpen);
+        ws.removeEventListener('error', onFail);
+        ws.removeEventListener('close', onFail);
+      };
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(ws);
+      };
+
+      const onFail = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Falha ao conectar ao servidor WebSocket'));
+      };
+
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('error', onFail);
+      ws.addEventListener('close', onFail);
+    });
+  }
+
+  private attachSocket(ws: WebSocket): void {
+    this.ws = ws;
+    this.reconnectAttempts = 0;
+    this.forceNextKeyframe = true;
+
+    ws.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string') return;
+      try {
+        const msg = JSON.parse(event.data) as { type?: string };
+        if (msg?.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) ws.send(PONG_PAYLOAD);
+          return;
+        }
+        if (msg?.type === 'request_keyframe') {
+          this.forceNextKeyframe = true;
+        }
+      } catch {}
+    });
+
+    ws.addEventListener('close', (event) => {
+      if (this.stopped || this.ws !== ws) return;
+      this.ws = null;
+      this.lastCloseCode = event.code;
+      if (event.code === CLOSE_REPLACED) {
+        this.stop('error', 'Outra transmissão assumiu esta sala');
+        return;
+      }
+      this.scheduleReconnect(event.code);
+    });
+
+    ws.addEventListener('error', () => {
+      if (this.stopped || this.ws !== ws) return;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+    });
+  }
+
+  private scheduleReconnect(code: number): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    if (this.reconnectAttempts >= RECONNECT_DELAYS_MS.length) {
+      const suffix = code ? ` (código ${code})` : '';
+      this.stop('error', `Conexão encerrada pelo servidor${suffix}`);
+      return;
+    }
+
+    const delay = RECONNECT_DELAYS_MS[this.reconnectAttempts++];
+    this.options.onStatusChange(
+      'reconnecting',
+      `Reconectando (${this.reconnectAttempts}/${RECONNECT_DELAYS_MS.length})...`,
+    );
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect();
+    }, delay);
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (this.stopped) return;
+    try {
+      const ws = await this.openSocket();
+      if (this.stopped) {
+        ws.close();
+        return;
+      }
+      this.attachSocket(ws);
+      this.announceCodec();
+      this.options.onStatusChange('live');
+    } catch {
+      if (!this.stopped) this.scheduleReconnect(this.lastCloseCode);
+    }
+  }
+
   public stop(finalStatus: 'stopped' | 'error' = 'stopped', detail?: string): void {
     if (this.stopped) return;
     this.stopped = true;
+
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
